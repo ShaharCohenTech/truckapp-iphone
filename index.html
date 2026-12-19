@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<!-- TruckApp for iPhone through the Bluefy browser (Web Bluetooth).
+     Protocol: see esp32/main.py. -->
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>TruckApp</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 30px; padding: 20px; background: linear-gradient(#16406B, #0A1F38) fixed; color: #fff;
+    font-family: -apple-system, "Segoe UI", Arial, sans-serif;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+  [hidden] { display: none !important; }
+  #status { font-size: 24px; font-weight: bold; text-align: center; }
+  #status.on { color: #7BE07F; }
+  #help { max-width: 320px; text-align: center; font-size: 17px; line-height: 1.5; }
+  #help a { color: #FFB84D; }
+  button { border: 0; border-radius: 12px; color: #fff; font: inherit; font-weight: bold; }
+  #connect { width: 220px; height: 60px; font-size: 20px; background: #1E78D6; }
+  #pinForm { display: flex; gap: 10px; }
+  #pin {
+    width: 160px; height: 50px; padding: 0 12px; font-size: 18px; color: #fff;
+    background: transparent; border: 1px solid #fff; border-radius: 8px;
+    -webkit-user-select: text; user-select: text;
+  }
+  #pin::placeholder { color: #cfd8e3; }
+  #pinForm button { height: 50px; padding: 0 18px; font-size: 17px; background: #424242; }
+  #note { min-height: 24px; margin: -18px 0; font-size: 16px; text-align: center; color: #FFB84D; }
+  .hold { width: 240px; height: 96px; font-size: 28px; touch-action: none; }
+  .hold:disabled { opacity: .35; }
+  .hold.down { filter: brightness(.75); transform: scale(.97); }
+  #open { background: #388E3C; }
+  #close { background: #D32F2F; }
+</style>
+</head>
+<body>
+  <div id="status" role="status">לא מחובר</div>
+  <div id="help" hidden>
+    הדפדפן הזה לא תומך ב-Bluetooth.<br>
+    באייפון: התקן את <a href="https://apps.apple.com/il/app/bluefy-web-ble-browser/id1492822055">Bluefy</a>
+    ופתח בתוכו את הקישור הזה.
+  </div>
+  <button id="connect" type="button">התחבר</button>
+  <form id="pinForm" hidden>
+    <input id="pin" placeholder="סיסמת המשאית" aria-label="סיסמת המשאית" maxlength="16" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+    <button type="submit">אימות</button>
+  </form>
+  <div id="note" role="alert"></div>
+  <button id="open" class="hold" type="button" disabled>פתח</button>
+  <button id="close" class="hold" type="button" disabled>סגור</button>
+
+<script>
+(() => {
+  const NAME_PREFIX = 'ESP32_Relays';
+  const SERVICE = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+  const RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+  const TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+  const OFF_DELAY_MS = 100;
+  const OFF_ATTEMPTS = 3;
+
+  const $ = (id) => document.getElementById(id);
+  let device = null;
+  let rx = null;
+  let tx = null;       // login result; missing on controllers with the old firmware
+  let ready = false;   // logged in: the hold buttons may work
+  let busy = false;
+  let queue = Promise.resolve();
+  const releases = [];
+
+  function render(text) {
+    const on = !!rx;
+    $('status').textContent = text;
+    $('status').classList.toggle('on', on);
+    $('connect').hidden = on;
+    $('connect').disabled = busy;
+    $('pinForm').hidden = !on || (ready && !!tx);
+    $('open').disabled = $('close').disabled = !ready;
+  }
+
+  function onDisconnected() {
+    rx = tx = null;
+    ready = false;
+    note('');
+    releases.forEach((r) => r(true));
+    render('לא מחובר');
+  }
+
+  function note(text) { $('note').textContent = text; }
+
+  // The password is remembered per truck, on this phone only.
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (_) { /* private mode */ } },
+    remove(k) { try { localStorage.removeItem(k); } catch (_) { /* private mode */ } },
+  };
+  const pinKey = () => 'truck-pin:' + device.name;
+  const truckName = () => {
+    const id = (device.name || '').slice(NAME_PREFIX.length).replace(/^_/, '');
+    return id ? 'מחובר למשאית ' + id : 'מחובר ל-ESP32';
+  };
+
+  async function login(pin) {
+    if (!pin || busy) return;
+    if (!tx) { send('PIN:' + pin); return; } // old firmware gives no answer
+    const result = tx;
+    busy = true;
+    let answer = '';
+    try {
+      await write(rx, new TextEncoder().encode('PIN:' + pin));
+      await new Promise((r) => setTimeout(r, 150));
+      answer = new TextDecoder().decode(await result.readValue());
+    } catch (_) { /* handled as no answer */ }
+    busy = false;
+    if (tx !== result) return; // disconnected meanwhile
+    const [word, number] = answer.split(':');
+    if (word === 'OK') {
+      ready = true;
+      store.set(pinKey(), pin);
+      $('pin').value = '';
+      note('');
+    } else if (word === 'BAD') {
+      store.remove(pinKey());
+      note('סיסמה שגויה. נשארו ' + number + ' ניסיונות');
+    } else if (word === 'LOCK') {
+      note('יותר מדי ניסיונות. נסה שוב בעוד ' + number + ' שניות');
+    } else {
+      note('לא התקבלה תשובה מהבקר. נסה שוב');
+    }
+    render(truckName());
+  }
+
+  async function connect() {
+    if (busy || rx) return;
+    busy = true;
+    render('מחפש ESP32...');
+    let message = 'לא מחובר';
+    try {
+      const picked = await navigator.bluetooth.requestDevice({
+        filters: [{ namePrefix: NAME_PREFIX }],
+        optionalServices: [SERVICE],
+      });
+      if (device) device.removeEventListener('gattserverdisconnected', onDisconnected);
+      device = picked;
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+      render('מתחבר...');
+      const server = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE);
+      const characteristic = await service.getCharacteristic(RX);
+      const result = await service.getCharacteristic(TX).catch(() => null);
+      if (device.gatt.connected) {
+        rx = characteristic;
+        tx = result;
+        ready = !tx;
+        queue = Promise.resolve();
+        message = truckName();
+      }
+    } catch (e) {
+      // NotFoundError also covers closing the device picker.
+      message = e && e.name === 'NotFoundError' ? 'לא נבחר בקר' : 'החיבור נכשל. נסה שוב';
+      if (device && device.gatt.connected) device.gatt.disconnect();
+    }
+    busy = false;
+    render(message);
+    if (tx) await login(store.get(pinKey()));
+  }
+
+  function write(characteristic, bytes) {
+    const p = characteristic.properties;
+    if (p && !p.write && p.writeWithoutResponse && characteristic.writeValueWithoutResponse) {
+      return characteristic.writeValueWithoutResponse(bytes);
+    }
+    return characteristic.writeValueWithResponse
+      ? characteristic.writeValueWithResponse(bytes)
+      : characteristic.writeValue(bytes);
+  }
+
+  // One write at a time, in order, so OFF can never overtake ON.
+  function send(cmd, attempts = 1) {
+    const target = rx;
+    if (!target) return;
+    const bytes = new TextEncoder().encode(cmd);
+    queue = queue.then(async () => {
+      for (let i = 1; i <= attempts && rx === target; i++) {
+        try { await write(target, bytes); return true; } catch (_) { /* retry */ }
+      }
+      return false;
+    }).then((ok) => {
+      if (ok || rx !== target) return;
+      if (attempts > 1) {
+        // OFF did not get through: drop the link rather than look healthy.
+        device.gatt.disconnect();
+        onDisconnected();
+        render('הפקודה "כבה" נכשלה! בדוק את המשאית');
+      } else {
+        render('הפקודה לא נשלחה');
+      }
+    });
+  }
+
+  function holdButton(id, on, off) {
+    const el = $(id);
+    let pointer = null;
+    const release = (silent) => {
+      if (pointer === null) return;
+      pointer = null;
+      el.classList.remove('down');
+      if (silent !== true) setTimeout(() => send(off, OFF_ATTEMPTS), OFF_DELAY_MS);
+    };
+    el.addEventListener('pointerdown', (e) => {
+      if (pointer !== null || !ready || e.button > 0) return;
+      e.preventDefault();
+      pointer = e.pointerId;
+      try { el.setPointerCapture(pointer); } catch (_) { /* optional */ }
+      el.classList.add('down');
+      send(on);
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      el.addEventListener(type, (e) => { if (e.pointerId === pointer) release(); });
+    }
+    releases.push(release);
+  }
+
+  holdButton('open', 'O_ON', 'O_OFF');
+  holdButton('close', 'C_ON', 'C_OFF');
+
+  // Leaving the page while holding must count as letting go.
+  const releaseAll = () => releases.forEach((r) => r());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+  window.addEventListener('pagehide', releaseAll);
+  window.addEventListener('blur', releaseAll);
+  document.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  $('connect').addEventListener('click', connect);
+  $('pinForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    login($('pin').value.trim());
+    $('pin').blur();
+  });
+
+  if (!navigator.bluetooth) {
+    $('help').hidden = false;
+    $('connect').hidden = true;
+  }
+})();
+</script>
+</body>
+</html>
